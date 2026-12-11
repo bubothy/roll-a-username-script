@@ -1,7 +1,8 @@
 --[[
-	Roll A Username - Signal Lost autoplayer (v5)
+	Roll A Username - Signal Lost autoplayer (v5.1)
 	Signal Lost only. It reads the play board, finds the player and the
 	moving hazards, jumps over the low ones, and never jumps into a high one.
+	The screen is read 10 times a second, not on every frame, so it stays light.
 	Right Shift shows the menu.
 ]]
 local Players = game:GetService("Players")
@@ -67,10 +68,32 @@ local function guiRoot()
 	end
 	return nil
 end
-local function isOpen() return guiRoot() ~= nil end
+-- the window and the board are found now and then, not on every frame
+local boardRect
+local rootCache, rootAt = nil, 0
+local boardCache, boardAt = nil, 0
+local function rootNow()
+	local now = os.clock()
+	if rootCache and now - rootAt < 1.0 and rootCache.Parent then return rootCache end
+	rootCache, rootAt = guiRoot(), now
+	return rootCache
+end
+local function boardNow()
+	local now = os.clock()
+	if boardCache and now - boardAt < 0.5 and boardCache.obj.Parent then
+		local d = boardCache.obj
+		local ok, pos = pcall(function() return d.AbsolutePosition end)
+		if ok and pos then
+			return { x = pos.X, y = pos.Y, w = d.AbsoluteSize.X, h = d.AbsoluteSize.Y, obj = d }
+		end
+	end
+	boardCache, boardAt = boardRect(), now
+	return boardCache
+end
+local function isOpen() return rootNow() ~= nil end
 -- the biggest visible box inside the window is the play board
-local function boardRect()
-	local root = guiRoot()
+function boardRect()
+	local root = rootNow()
 	if not root then return nil end
 	local best = nil
 	local function take(d)
@@ -95,7 +118,7 @@ local function boardRect()
 	return best
 end
 local function collect()
-	local root, board = guiRoot(), boardRect()
+	local root, board = rootNow(), boardNow()
 	if not root or not board then return {}, nil end
 	local out = {}
 	local bx, by = board.x, board.y
@@ -221,14 +244,16 @@ local function press(quiet)
 		ok = pcall(function()
 			local x, y = centre()
 			VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
-			task.wait(0.01)
-			VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+			task.delay(0.02, function()
+				pcall(VIM.SendMouseButtonEvent, VIM, x, y, 0, false, game, 1)
+			end)
 		end)
 	else
 		ok = pcall(function()
 			VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-			task.wait(0.01)
-			VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+			task.delay(0.02, function()
+				pcall(VIM.SendKeyEvent, VIM, false, Enum.KeyCode.Space, false, game)
+			end)
 		end)
 	end
 	if not quiet then
@@ -248,7 +273,7 @@ local function calibrate(quiet)
 	end
 	S.calibrating = true
 	if not quiet then log("Reading Signal Lost ...", COL.dim) end
-	for _ = 1, 25 do
+	for _ = 1, 15 do
 		local l = collect()
 		track(l, 0.03)
 		task.wait(0.03)
@@ -321,7 +346,6 @@ end
 local function think()
 	local p = S.box
 	if not p then return end
-	local groundY = S.groundY or (p.y + p.h)
 	local feet = p.y + p.h
 	if feet > S.restFeet then S.restFeet = feet end
 	if S.restFeet - feet > 14 then
@@ -374,6 +398,31 @@ local function measureJump()
 		S.jumpStart, S.wasAir = 0, false
 	end
 end
+-- the whole screen is read 10 times a second, only moving pieces in between
+local sampleAt, walked = 0, {}
+local function sample(now)
+	if now - sampleAt >= 0.1 or #walked == 0 then
+		walked = (collect())
+		sampleAt = now
+		return walked, boardNow()
+	end
+	for i = #walked, 1, -1 do
+		local o = walked[i]
+		if not o.obj.Parent then
+			table.remove(walked, i)
+		else
+			local h = hist[o.obj]
+			if o.obj == S.player or (h and (h.moved > 2 or math.abs(h.vx) > 6)) then
+				local ok, pos = pcall(function() return o.obj.AbsolutePosition end)
+				if ok and pos then
+					local sz = o.obj.AbsoluteSize
+					o.x, o.y, o.w, o.h = pos.X, pos.Y, sz.X, sz.Y
+				end
+			end
+		end
+	end
+	return walked, boardNow()
+end
 local lastSample = 0
 local function tick()
 	if not S.running then return end
@@ -382,7 +431,7 @@ local function tick()
 	local dt = now - lastSample
 	if dt < 0.03 then return end
 	lastSample = now
-	local list, board = collect()
+	local list, board = sample(now)
 	if not board then return end
 	S.board = board
 	track(list, dt)
@@ -430,7 +479,7 @@ local function dump()
 	add(string.format("speed %.0f | floor %s | lead %.2fs | airtime %s | presses %d",
 		S.speed, tostring(S.groundY), S.lead, tostring(S.airtime), S.presses))
 	add("debug", S.debug, "|", S.debug2)
-	local r, b = guiRoot(), boardRect()
+	local r, b = rootNow(), boardNow()
 	add("window:", r and r:GetFullName() or "not found")
 	add("board:", b and string.format("%.0f,%.0f %.0fx%.0f %s", b.x, b.y, b.w, b.h, b.obj:GetFullName()) or "not found")
 	add("player:", S.player and S.player:GetFullName() or "none")
@@ -678,8 +727,11 @@ button(dumpPage, "Show dump", 118, 336, 110, 26, COL.panel, function()
 	dumpText.Text = string.sub(dump(), 1, 6000)
 end)
 showTab("Signal Lost")
+local statusAt = 0
 RS.Heartbeat:Connect(function()
 	tick()
+	if os.clock() - statusAt < 0.3 then return end
+	statusAt = os.clock()
 	if S.running then
 		status.Text = "Playing. " .. S.presses .. " jumps, " .. S.restarts .. " restarts. "
 			.. S.debug .. (S.debug2 ~= "" and (" | " .. S.debug2) or "")
