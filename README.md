@@ -1,7 +1,7 @@
 # Roll A Username minigames
 
-Autoplayer for the arcade minigames **Signal Lost** (a Chrome Dino style runner) and
-**Bamboo Breeze** (a Flappy Bird style flyer) in
+Autoplayer for the arcade minigames **Signal Lost** (Dino style runner) and
+**Bamboo Breeze** (Flappy Bird style flyer) in
 [Roll A Username](https://www.roblox.com/games/92988546226876) (place 92988546226876).
 
 ## Load
@@ -10,20 +10,28 @@ Autoplayer for the arcade minigames **Signal Lost** (a Chrome Dino style runner)
 loadstring(game:HttpGet("https://raw.githubusercontent.com/bubothy/roll-a-username-script/main/load.lua?t=" .. tostring(os.time())))()
 ```
 
-## How it plays
+## How to use
 
-1. Open the minigame in the game.
-2. Open the menu with Right Shift, go to its tab, press **Play**.
-3. The script reads the screen for about 1 second. It finds the player sprite, the
-   moving obstacles, and the floor line.
-4. Signal Lost: it jumps when the next obstacle gets close. The jump point follows the
-   speed of the game, so it also works later in the run.
-5. Bamboo Breeze: it flaps when the bird drops below a low line.
+1. Open one minigame and start it.
+2. Open the menu with Right Shift, pick the tab for that minigame, press Play.
+3. The script reads the play board for about one second, then plays.
 
-If the game listens to clicks instead of a key, press **Press: Space** to change it to
-**Press: Click**. **Test jump** sends one press, to check which one works.
+## Buttons
 
-If it picks the wrong sprite, press **Read the screen again** while the game runs.
-**Copy dump** copies every sprite, its screen place, and all remotes, for tuning.
+- **Play / Stop**: start or stop the autoplay.
+- **Test press**: sends one Space press (or one click).
+- **Set player**: then click the player sprite in the game. Use this if the script
+  picks the wrong sprite.
+- **Read again**: reads the play board again.
+- **Press: Space / Click**: chooses how the script presses.
+- **- / +**: makes the jump come later or earlier, in steps of 10 ms. For the bird
+  it makes the flap height lower or higher.
+- **Copy dump**: copies the sprite list and the remote list. Send that text to Buffy.
 
-Right Shift shows or hides the menu.
+## What the script does
+
+- Finds the biggest box inside the minigame window: that is the play board.
+- Finds the player sprite: the one that stays on the left and does not move sideways.
+- Signal Lost: jumps when the next obstacle is close, and does not jump in the air.
+- Bamboo Breeze: finds the next pair of pipes and aims at the middle of the gap.
+- Presses Space to restart when the game stops moving.
