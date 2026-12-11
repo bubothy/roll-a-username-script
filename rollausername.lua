@@ -1,828 +1,656 @@
 --[[
-	Roll A Username - Signal Lost + Bamboo Breeze autoplayer
-	Signal Lost is a Chrome Dino style runner. Bamboo Breeze is a Flappy Bird style flyer.
-	The script watches the minigame on screen, finds the player sprite and the
-	moving obstacles, and presses jump or flap at the right moment.
-
-	Tabs: Signal Lost, Bamboo Breeze, Log, Dump
-	Right Shift shows or hides the menu.
+	Roll A Username - Signal Lost + Bamboo Breeze autoplayer (v4)
+	Reads the play board, finds the player and the moving pieces, then
+	presses jump or flap at the right moment. Right Shift shows the menu.
 ]]
-
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
-local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
-local TextService = game:GetService("TextService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-
-local LP = Players.LocalPlayer
-local PG = LP:WaitForChild("PlayerGui")
+local RS = game:GetService("RunService")
+local TS = game:GetService("TextService")
+local VIM = game:GetService("VirtualInputManager")
+local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local CAM = workspace.CurrentCamera
 
 local GAMES = {
 	{ key = "signal", name = "Signal Lost", mode = "runner", words = { "signal", "lost", "radio", "static" } },
 	{ key = "bamboo", name = "Bamboo Breeze", mode = "flap", words = { "bamboo", "breeze", "panda", "leaf" } },
 }
-local GAME_BY_KEY = {}
-for _, g in ipairs(GAMES) do GAME_BY_KEY[g.key] = g end
+local BY_KEY = {}
+for _, g in ipairs(GAMES) do BY_KEY[g.key] = g end
 
 local COL = {
-	bg = Color3.fromRGB(14, 14, 18),
-	panel = Color3.fromRGB(23, 23, 30),
-	panel2 = Color3.fromRGB(31, 31, 40),
-	line = Color3.fromRGB(40, 40, 52),
-	text = Color3.fromRGB(236, 236, 244),
-	dim = Color3.fromRGB(142, 142, 158),
-	accent = Color3.fromRGB(123, 97, 255),
-	ok = Color3.fromRGB(90, 220, 150),
-	warn = Color3.fromRGB(255, 196, 90),
-	bad = Color3.fromRGB(255, 100, 110),
+	bg = Color3.fromRGB(14, 14, 18), panel = Color3.fromRGB(23, 23, 30),
+	panel2 = Color3.fromRGB(31, 31, 40), line = Color3.fromRGB(40, 40, 52),
+	text = Color3.fromRGB(236, 236, 244), dim = Color3.fromRGB(142, 142, 158),
+	accent = Color3.fromRGB(123, 97, 255), ok = Color3.fromRGB(90, 220, 150),
+	warn = Color3.fromRGB(255, 196, 90), bad = Color3.fromRGB(255, 100, 110),
 }
 
--- ================= state =================
 local S = {
-	running = false,
-	key = nil,
-	mode = nil,
-	input = "space",       -- "space" or "click"
-	autoStart = true,
-	player = nil,
-	calibrating = false,
-	calibratedAt = 0,
-	obstacles = {},
-	prevX = setmetatable({}, { __mode = "k" }),
-	moveAmt = setmetatable({}, { __mode = "k" }),
-	speed = 240,
-	groundY = nil,
-	areaTop = nil,
-	lastJump = 0,
-	lastSample = 0,
-	beats = 0,
-	plays = 0,
+	running = false, key = nil, input = "space", lead = 0.17, bias = 0,
+	player = nil, calibrating = false, calibratedAt = 0, speed = 240,
+	groundY = nil, areaTop = nil, areaBottom = nil, lastPress = 0,
+	presses = 0, restarts = 0, startedAt = 0, lastMove = 0, pick = false, debug = "",
 }
-
-local ui = { statusOf = {}, autoOf = {}, inputOf = {} }
-local LOG_ADD = nil
-
-local function log(text, colour)
-	pcall(function() print("[RAU] " .. tostring(text)) end)
-	if LOG_ADD then LOG_ADD(tostring(text), colour) end
+local ui = { statusOf = {} }
+local LOG = nil
+local function log(t, c)
+	pcall(print, "[RAU] " .. tostring(t))
+	if LOG then LOG(tostring(t), c) end
 end
-
-local function lower(s) return string.lower(tostring(s)) end
-
-local function hasWord(text, words)
-	local s = lower(text)
-	for _, w in ipairs(words) do
-		if string.find(s, w, 1, true) then return true end
-	end
+local function clamp(v, a, b) if v < a then return a end if v > b then return b end return v end
+local function hasWord(name, words)
+	local s = string.lower(tostring(name))
+	for _, w in ipairs(words) do if string.find(s, w, 1, true) then return true end end
 	return false
 end
-
-local function plain(v)
-	if type(v) == "Instance" then return v:GetFullName() end
-	if type(v) == "table" then
-		local out = {}
-		for i, x in ipairs(v) do out[i] = plain(x) end
-		return out
-	end
-	return v
-end
-
--- ================= minigame lookup =================
 local function shown(d)
-	if d:IsA("ScreenGui") then return d.Enabled end
+	if d:IsA("ScreenGui") or d:IsA("SurfaceGui") or d:IsA("BillboardGui") then return d.Enabled end
 	local ok, v = pcall(function() return d.Visible end)
-	return ok and v
+	return ok and v and true
 end
-
-local function uiOf(g)
-	local hits = {}
-	for _, d in ipairs(PG:GetDescendants()) do
-		if d:IsA("ScreenGui") or d:IsA("Frame") or d:IsA("CanvasGroup") then
-			if shown(d) and hasWord(d.Name, g.words) then table.insert(hits, d) end
-		end
-	end
-	return hits
-end
-
-local function guiRoot(g)
-	local hits = uiOf(g)
-	if #hits == 0 then return nil end
-	local node = hits[1]
-	while node.Parent and node.Parent ~= PG do node = node.Parent end
-	return node
-end
-
-local function isOpen(g)
-	local root = guiRoot(g)
-	if not root then return false end
-	if root:IsA("ScreenGui") then return root.Enabled end
-	return true
-end
-
--- every visible sprite inside the minigame, with its screen box
-local function collect(g)
-	local root = guiRoot(g)
-	if not root then return {} end
+local function roots()
 	local out = {}
-	for _, d in ipairs(root:GetDescendants()) do
-		local okSize = pcall(function() return d.AbsoluteSize end)
-		if okSize and shown(d)
-			and (d:IsA("Frame") or d:IsA("ImageLabel") or d:IsA("ImageButton") or d:IsA("TextButton")) then
-			local size = d.AbsoluteSize
-			if size.X >= 4 and size.Y >= 4 and size.X <= 640 and size.Y <= 640 then
-				table.insert(out, { obj = d, x = d.AbsolutePosition.X, y = d.AbsolutePosition.Y, w = size.X, h = size.Y })
-			end
+	for _, d in ipairs(PG:GetDescendants()) do
+		if (d:IsA("ScreenGui") or d:IsA("SurfaceGui") or d:IsA("BillboardGui")) and shown(d) then
+			table.insert(out, d)
 		end
 	end
 	return out
 end
-
--- ================= input =================
-local function playAreaCentre(g)
-	local root = guiRoot(g)
-	local x, y = CAM.ViewportSize.X / 2, CAM.ViewportSize.Y / 2
-	if root and not root:IsA("ScreenGui") then
-		local box = root
-		if box then
-			x = box.AbsolutePosition.X + box.AbsoluteSize.X / 2
-			y = box.AbsolutePosition.Y + box.AbsoluteSize.Y / 2
+local function guiRoot(g)
+	for _, r in ipairs(roots()) do if hasWord(r.Name, g.words) then return r end end
+	for _, r in ipairs(roots()) do
+		for _, d in ipairs(r:GetDescendants()) do
+			if (d:IsA("Frame") or d:IsA("CanvasGroup")) and shown(d) and hasWord(d.Name, g.words) then
+				return d
+			end
 		end
 	end
-	return x, y
+	return nil
 end
-
-local function press(g)
-	local ok = false
+local function isOpen(g)
+	local root = guiRoot(g)
+	if not root then return false end
+	if root:IsA("ScreenGui") or root:IsA("SurfaceGui") or root:IsA("BillboardGui") then return root.Enabled end
+	return true
+end
+-- the biggest visible box inside the window is the play board
+local function boardRect(g)
+	local root = guiRoot(g)
+	if not root then return nil end
+	local best = nil
+	local function take(d)
+		if d == root or not shown(d) then return end
+		local ok, size = pcall(function() return d.AbsoluteSize end)
+		if not ok or not size or size.X < 120 or size.Y < 90 then return end
+		if not best or size.X * size.Y > best.w * best.h then
+			best = { x = d.AbsolutePosition.X, y = d.AbsolutePosition.Y, w = size.X, h = size.Y, obj = d }
+		end
+	end
+	if root:IsA("ScreenGui") or root:IsA("SurfaceGui") or root:IsA("BillboardGui") then
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("Frame") or d:IsA("ImageLabel") or d:IsA("CanvasGroup") then take(d) end
+		end
+	end
+	if not best then
+		local ok, size = pcall(function() return root.AbsoluteSize end)
+		if ok and size and size.X >= 80 and size.Y >= 60 then
+			best = { x = root.AbsolutePosition.X, y = root.AbsolutePosition.Y, w = size.X, h = size.Y, obj = root }
+		end
+	end
+	return best
+end
+local function collect(g)
+	local root, board = guiRoot(g), boardRect(g)
+	if not root or not board then return {}, nil end
+	local out = {}
+	local bx, by = board.x, board.y
+	local br, bb = board.x + board.w, board.y + board.h
+	local area = board.w * board.h
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("Frame") or d:IsA("ImageLabel") or d:IsA("ImageButton")
+			or d:IsA("TextButton") or d:IsA("TextLabel") then
+			if shown(d) then
+				local ok, size = pcall(function() return d.AbsoluteSize end)
+				if ok and size and size.X >= 4 and size.Y >= 4 then
+					local x, y = d.AbsolutePosition.X, d.AbsolutePosition.Y
+					if x + size.X > bx + 1 and x < br - 1 and y + size.Y > by + 1 and y < bb - 1
+						and size.X * size.Y < area * 0.65 then
+						table.insert(out, { obj = d, x = x, y = y, w = size.X, h = size.Y })
+					end
+				end
+			end
+		end
+	end
+	return out, board
+end
+local function centre(g)
+	local b = boardRect(g)
+	if b then return b.x + b.w / 2, b.y + b.h / 2 end
+	return CAM.ViewportSize.X / 2, CAM.ViewportSize.Y / 2
+end
+local function press(g, quiet)
+	local ok
 	if S.input == "click" then
 		ok = pcall(function()
-			local x, y = playAreaCentre(g)
-			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-			VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+			local x, y = centre(g)
+			VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
+			task.wait(0.01)
+			VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
 		end)
 	else
 		ok = pcall(function()
-			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+			VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+			task.wait(0.01)
+			VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
 		end)
 	end
-	if not ok then
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-		end)
+	if not quiet then
+		if ok then S.presses += 1 else log("The press did not go through. Try the other press mode.", COL.bad) end
 	end
-	S.lastJump = os.clock()
+	S.lastPress = os.clock()
 end
-
--- ================= calibrate =================
--- watch the screen for a moment, then decide which sprite is the player
-local function calibrate(g)
-	local root = guiRoot(g)
-	if not root then
-		log("I cannot see a window named " .. g.name .. " yet. Open the minigame first.", COL.warn)
-		return false
-	end
-	S.calibrating = true
-	log("Reading the screen for " .. g.name .. " ...", COL.dim)
-
-	local first, last = {}, {}
-	for _ = 1, 20 do
-		for _, o in ipairs(collect(g)) do
-			if not first[o.obj] then first[o.obj] = { x = o.x, y = o.y, w = o.w, h = o.h } end
-			last[o.obj] = { x = o.x, y = o.y, w = o.w, h = o.h }
-		end
-		task.wait(0.06)
-	end
-
-	local moving = {}
-	local topY, groundY = math.huge, -math.huge
-
-	-- the floor and the top of the play area
-	for obj, a in pairs(first) do
-		local b = last[obj]
-		if b then
-			if (b.x - a.x) < -4 then
-				table.insert(moving, { obj = obj, w = a.w, h = a.h })
-			end
-			topY = math.min(topY, b.y)
-			groundY = math.max(groundY, b.y + a.h)
-		end
-	end
-	if topY == math.huge then topY = 0 end
-	if groundY == -math.huge then groundY = CAM.ViewportSize.Y end
-
-	-- then the sprite that stands still and looks like a player
-	local bestScore, bestObj = -math.huge, nil
-	local screenW = CAM.ViewportSize.X
-	for obj, a in pairs(first) do
-		local b = last[obj]
-		if b then
-			local dx = b.x - a.x
-			local dy = b.y - a.y
-			local area = a.w * a.h
-			if math.abs(dx) <= 4 and area >= 40 and area <= 40000 and a.w < 320 and a.h < 320 then
-				local score
-				if g.mode == "flap" then
-					score = math.abs(dy) * 3 - area / 4000 - math.abs(a.x - screenW * 0.22) * 0.3
-				else
-					local floorGap = math.abs((b.y + a.h) - groundY)
-					score = -floorGap * 3 - area / 3000 - math.abs(a.x - screenW * 0.15) * 0.5
-				end
-				if score > bestScore then bestScore, bestObj = score, { obj = obj, w = a.w, h = a.h } end
-			end
-		end
-	end
-
-	if not bestObj then
-		log("I found no player sprite. Press Dump and send me the text.", COL.bad)
-		S.calibrating = false
-		return false
-	end
-
-	S.player = bestObj.obj
-	S.obstacles = moving
-	S.groundY = groundY
-	S.areaTop = topY
-	S.calibrating = false
-	S.calibratedAt = os.clock()
-
-	log("Player found: " .. bestObj.obj:GetFullName(), COL.ok)
-	log("Moving pieces: " .. tostring(#moving) .. ". Play area top " .. tostring(math.floor(topY))
-		.. ", floor " .. tostring(math.floor(groundY)) .. ".", COL.dim)
-	return true
-end
-
--- ================= frame logic =================
-local function sampleSpeed(list, dt)
-	if dt <= 0 then return end
-	local fastest = 0
-	for _, o in ipairs(list) do
-		local prev = S.prevX[o.obj]
-		if prev then
-			local moved = prev - o.x
-			S.moveAmt[o.obj] = moved
-			local v = moved / dt
-			if v > fastest then fastest = v end
-		end
-		S.prevX[o.obj] = o.x
-	end
-	if fastest > 5 then
-		S.speed = S.speed * 0.7 + fastest * 0.3
-	end
-end
-
-local function runnerStep(g, list)
-	local p = S.player
-	if not p or not p.Parent then return end
-	local px = p.AbsolutePosition.X
-	local py = p.AbsolutePosition.Y
-	local pw = p.AbsoluteSize.X
-	local ph = p.AbsoluteSize.Y
-	local right = px + pw
-
-	for _, o in ipairs(list) do
-		if o.obj ~= p then
-			local moved = S.moveAmt[o.obj]
-			local movingLeft = moved and moved > 0.6
-			if movingLeft then
-				local gap = o.x - right
-				local lead = S.speed * 0.19 + 8
-				local lowEnough = (o.y + o.h) > (py + ph * 0.55)
-				if gap > -o.w and gap < lead and lowEnough then
-					if os.clock() - S.lastJump > 0.14 then
-						press(g)
-						S.beats += 1
-					end
-					break
-				end
-			end
-		end
-	end
-end
-
-local function flapStep(g, list)
-	local p = S.player
-	if not p or not p.Parent then
-		-- no player known: keep the bird up on a steady rhythm
-		if os.clock() - S.lastJump > 0.38 then
-			press(g)
-			S.beats += 1
-		end
+local function calibrate(g, quiet)
+	if not guiRoot(g) then
+		log("I cannot see a window named " .. g.name .. ". Open the minigame first.", COL.warn)
 		return
 	end
-	local bottom = p.AbsolutePosition.Y + p.AbsoluteSize.Y
-	local floor = S.groundY or CAM.ViewportSize.Y
-	local top = S.areaTop or 0
-	local height = math.max(60, floor - top)
-	local line = floor - height * 0.34
-	if bottom > line and os.clock() - S.lastJump > 0.1 then
-		press(g)
-		S.beats += 1
+	local _, board = collect(g)
+	if not board then
+		log("The window is open, but I see no play board inside it.", COL.warn)
+		return
+	end
+	S.calibrating = true
+	if not quiet then log("Reading " .. g.name .. " ...", COL.dim) end
+	local hist, moved = {}, 0
+	for _ = 1, 30 do
+		for _, o in ipairs((collect(g))) do
+			local r = hist[o.obj]
+			if not r then
+				r = { xs = {}, ys = {}, w = o.w, h = o.h }
+				hist[o.obj] = r
+			end
+			table.insert(r.xs, o.x)
+			table.insert(r.ys, o.y)
+		end
+		task.wait(0.03)
+	end
+	local top, bottom = math.huge, -math.huge
+	for _, r in pairs(hist) do
+		local minY = math.huge
+		for _, y in ipairs(r.ys) do if y < minY then minY = y end end
+		top = math.min(top, minY)
+		bottom = math.max(bottom, minY + r.h)
+		if math.abs(r.xs[#r.xs] - r.xs[1]) > 6 then moved += 1 end
+	end
+	if top == math.huge then top = board.y end
+	if bottom == -math.huge then bottom = board.y + board.h end
+	local player, best = nil, -math.huge
+	for obj, r in pairs(hist) do
+		local dx = math.abs(r.xs[#r.xs] - r.xs[1])
+		local area = r.w * r.h
+		if dx <= 8 and area >= 30 and r.w < board.w * 0.5 and r.h < board.h * 0.9 then
+			local minY, maxY = math.huge, -math.huge
+			for _, y in ipairs(r.ys) do
+				if y < minY then minY = y end
+				if y > maxY then maxY = y end
+			end
+			local cx = r.xs[#r.xs] + r.w / 2
+			local score
+			if g.mode == "flap" then
+				score = (maxY - minY) * 4 - area / 4000 - math.abs(cx - (board.x + board.w * 0.25)) * 0.4
+			else
+				score = 60 - math.abs((r.ys[#r.ys] + r.h) - bottom) * 2 - area / 2500
+					- math.abs(cx - (board.x + board.w * 0.18)) * 0.4
+			end
+			if score > best then best, player = score, obj end
+		end
+	end
+	S.calibrating = false
+	S.calibratedAt = os.clock()
+	S.areaTop, S.groundY, S.areaBottom = top, bottom, board.y + board.h
+	if not player then
+		log("No player sprite found. Press Set player, then click the player.", COL.bad)
+		return
+	end
+	S.player = player
+	if not quiet then
+		log("Player: " .. player:GetFullName(), COL.ok)
+		log("Board " .. math.floor(board.w) .. "x" .. math.floor(board.h) .. ", " .. moved
+			.. " pieces move, floor " .. math.floor(bottom) .. ".", COL.dim)
 	end
 end
-
+local function pickPlayer(g) S.pick = true log("Click the player sprite in the game now.", COL.warn) end
+UIS.InputBegan:Connect(function(input, typing)
+	if typing or not S.pick then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1
+		and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	S.pick = false
+	local g = BY_KEY[S.key or "signal"]
+	if not g then return end
+	local best, bestArea = nil, math.huge
+	for _, o in ipairs((collect(g))) do
+		if input.Position.X >= o.x and input.Position.X <= o.x + o.w
+			and input.Position.Y >= o.y and input.Position.Y <= o.y + o.h then
+			local area = o.w * o.h
+			if area < bestArea then bestArea, best = area, o.obj end
+		end
+	end
+	if best then
+		S.player = best
+		log("Player set to " .. best:GetFullName(), COL.ok)
+	else
+		log("Nothing was under that click. Try again nearer the middle.", COL.bad)
+	end
+end)
+local prevX = setmetatable({}, { __mode = "k" })
+local movedX = setmetatable({}, { __mode = "k" })
+local function speedOf(list, dt)
+	if dt <= 0 then return end
+	local fast = 0
+	for _, o in ipairs(list) do
+		local p = prevX[o.obj]
+		if p then
+			local m = p - o.x
+			movedX[o.obj] = m
+			if m / dt > fast then fast = m / dt end
+		end
+		prevX[o.obj] = o.x
+	end
+	if fast > 5 then S.speed = S.speed * 0.75 + fast * 0.25 end
+end
+local function box()
+	local p = S.player
+	if not p or not p.Parent then return nil end
+	local ok, pos = pcall(function() return p.AbsolutePosition end)
+	if not ok or not pos then return nil end
+	local s = p.AbsoluteSize
+	return { x = pos.X, y = pos.Y, w = s.X, h = s.Y }
+end
+local function runnerStep(g, list)
+	local p = box()
+	if not p then return end
+	local floor = S.groundY or (p.y + p.h)
+	if (p.y + p.h) < floor - 10 then return end
+	local right, soonest, gap = p.x + p.w, nil, math.huge
+	for _, o in ipairs(list) do
+		if o.obj ~= S.player then
+			local m = movedX[o.obj]
+			if m and m > 0.6 then
+				local d = o.x - right
+				if (o.y + o.h) > (p.y + p.h * 0.6) and o.y < (p.y + p.h)
+					and d > -o.w * 0.6 and d < 300 and d < gap then
+					gap, soonest = d, o
+				end
+			end
+		end
+	end
+	local tth = gap / math.max(S.speed, 1)
+	S.debug = string.format("speed %.0f  next %.0f px  %.2fs", S.speed, gap, tth)
+	if soonest and tth <= clamp(S.lead, 0.05, 0.45) and os.clock() - S.lastPress > 0.16 then
+		press(g)
+	end
+end
+local function nextGap(list)
+	local b = box()
+	if not b then return nil end
+	local ahead = {}
+	for _, o in ipairs(list) do
+		local m = movedX[o.obj]
+		if o.obj ~= S.player and m and math.abs(m) > 0.3 then table.insert(ahead, o) end
+	end
+	local bx, best, dist = b.x + b.w, nil, math.huge
+	for _, top in ipairs(ahead) do
+		for _, low in ipairs(ahead) do
+			if top ~= low then
+				local overlap = math.min(top.x + top.w, low.x + low.w) - math.max(top.x, low.x)
+				if overlap > math.min(top.w, low.w) * 0.5 and (top.y + top.h) < low.y then
+					local d = top.x - bx
+					if d > -top.w * 0.8 and d < dist then
+						dist = d
+						best = { centre = ((top.y + top.h) + low.y) / 2, dist = d }
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+local function flapStep(g, list, board)
+	local b = box()
+	if not b then return end
+	local top = S.areaTop or (board and board.y) or 0
+	local low = S.areaBottom or (board and (board.y + board.h)) or CAM.ViewportSize.Y
+	local gap = nextGap(list)
+	local target = gap and gap.centre or (top + (low - top) * 0.45)
+	local centre = b.y + b.h / 2
+	S.debug = string.format("target %.0f  bird %.0f", target, centre)
+	if centre > target + S.bias and os.clock() - S.lastPress > 0.09 then press(g) end
+end
+local lastSample = 0
 local function tick()
 	if not S.running or not S.key then return end
-	local g = GAME_BY_KEY[S.key]
+	local g = BY_KEY[S.key]
 	if not isOpen(g) then return end
 	local now = os.clock()
-	local dt = now - S.lastSample
-	if dt < 0.05 then return end
-	S.lastSample = now
-
-	local list = collect(g)
+	local dt = now - lastSample
+	if dt < 0.035 then return end
+	lastSample = now
+	local list, board = collect(g)
 	if not S.player or not S.player.Parent then
 		if not S.calibrating and now - S.calibratedAt > 1.5 then
 			S.calibratedAt = now
-			task.spawn(function() calibrate(g) end)
+			task.spawn(calibrate, g, true)
 		end
 		return
 	end
-	sampleSpeed(list, dt)
-	if g.mode == "runner" then
-		runnerStep(g, list)
-	else
-		flapStep(g, list)
+	speedOf(list, dt)
+	local moving = false
+	for _, o in ipairs(list) do
+		local m = movedX[o.obj]
+		if m and math.abs(m) > 0.6 then moving = true break end
 	end
+	if moving then
+		S.lastMove = now
+	elseif now - math.max(S.lastMove, S.startedAt) > 1.4 then
+		S.restarts += 1
+		S.lastMove = now
+		log("The game looks stopped. Pressing Space to restart.", COL.warn)
+		press(g, true)
+		return
+	end
+	if g.mode == "runner" then runnerStep(g, list) else flapStep(g, list, board) end
 end
-
 local function start(g)
-	S.key = g.key
-	S.mode = g.mode
-	S.running = true
-	S.plays += 1
+	S.key, S.running = g.key, true
+	S.startedAt, S.lastMove, S.calibratedAt = os.clock(), os.clock(), os.clock()
+	S.presses, S.restarts = 0, 0
 	if S.player and not S.player.Parent then S.player = nil end
-	S.calibratedAt = os.clock()
 	calibrate(g)
 	log(g.name .. ": autoplay on.", COL.ok)
 end
-
-local function stop()
-	S.running = false
-	log("Autoplay off.", COL.dim)
-end
-
--- ================= dump =================
-local function buildDump()
-	local lines = {}
-	table.insert(lines, "RAU dump | place " .. tostring(game.PlaceId) .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
-	table.insert(lines, "viewport " .. tostring(CAM.ViewportSize.X) .. "x" .. tostring(CAM.ViewportSize.Y))
-	table.insert(lines, "player " .. (S.player and S.player:GetFullName() or "none"))
-	table.insert(lines, "speed " .. tostring(math.floor(S.speed)) .. " px/s | floor " .. tostring(S.groundY))
+local function stop() S.running = false log("Autoplay off.", COL.dim) end
+local function dump()
+	local out = {}
+	local function add(...) table.insert(out, table.concat({ ... }, " ")) end
+	add("RAU dump | place", game.PlaceId, "|", os.date("%Y-%m-%d %H:%M:%S"))
+	add("viewport", CAM.ViewportSize.X .. "x" .. CAM.ViewportSize.Y)
+	add("player", S.player and S.player:GetFullName() or "none")
+	add(string.format("speed %.0f | floor %s | top %s | lead %.2fs | bias %.0f",
+		S.speed, tostring(S.groundY), tostring(S.areaTop), S.lead, S.bias))
+	add("debug", S.debug)
 	for _, g in ipairs(GAMES) do
-		local root = guiRoot(g)
-		table.insert(lines, g.name .. " window: " .. (root and root:GetFullName() or "not found"))
-	end
-	table.insert(lines, "", "== PlayerGui tree ==")
-	for _, d in ipairs(PG:GetDescendants()) do
-		if d:IsA("ScreenGui") or d:IsA("Frame") or d:IsA("TextButton")
-			or d:IsA("ImageButton") or d:IsA("ImageLabel") or d:IsA("TextLabel") then
-			local extra = ""
-			if d:IsA("TextButton") or d:IsA("TextLabel") then
-				extra = ' text="' .. tostring(d.Text) .. '"'
+		local r, b = guiRoot(g), boardRect(g)
+		add(g.name, "window:", r and r:GetFullName() or "not found")
+		add(g.name, "board:", b and string.format("%.0f,%.0f %.0fx%.0f %s",
+			b.x, b.y, b.w, b.h, b.obj:GetFullName()) or "not found")
+		if r then
+			local list = collect(g)
+			add(g.name, "sprites:", #list)
+			for _, o in ipairs(list) do
+				local m = movedX[o.obj]
+				add("  ", o.obj:GetFullName(), string.format("pos=%.0f,%.0f size=%.0fx%.0f moved=%s",
+					o.x, o.y, o.w, o.h, m and string.format("%.1f", m) or "-"))
 			end
-			table.insert(lines, d.ClassName .. " " .. d:GetFullName() .. " visible=" .. tostring(d.Visible)
-				.. " pos=" .. tostring(math.floor(d.AbsolutePosition.X)) .. "," .. tostring(math.floor(d.AbsolutePosition.Y))
-				.. " size=" .. tostring(math.floor(d.AbsoluteSize.X)) .. "x" .. tostring(math.floor(d.AbsoluteSize.Y)) .. extra)
 		end
 	end
-	table.insert(lines, "", "== Remotes ==")
+	add("", "== PlayerGui tree ==")
+	for _, d in ipairs(PG:GetDescendants()) do
+		if d:IsA("ScreenGui") or d:IsA("Frame") or d:IsA("TextButton") or d:IsA("ImageButton")
+			or d:IsA("ImageLabel") or d:IsA("TextLabel") then
+			local t = (d:IsA("TextLabel") or d:IsA("TextButton")) and (' text="' .. tostring(d.Text) .. '"') or ""
+			add(d.ClassName, d:GetFullName(), "visible=" .. tostring(d.Visible),
+				string.format("pos=%d,%d size=%dx%d", d.AbsolutePosition.X, d.AbsolutePosition.Y,
+					d.AbsoluteSize.X, d.AbsoluteSize.Y) .. t)
+		end
+	end
+	add("", "== Remotes ==")
 	for _, d in ipairs(game:GetDescendants()) do
 		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
-			table.insert(lines, d.ClassName .. " " .. d:GetFullName())
+			add(d.ClassName, d:GetFullName())
 		end
 	end
-	return table.concat(lines, "\n")
+	return table.concat(out, "\n")
 end
-
--- ================= ui kit =================
-local function corner(parent, radius)
+-- ===== menu =====
+local function corner(p, r)
 	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius or 8)
-	c.Parent = parent
-	return c
+	c.CornerRadius = UDim.new(0, r or 8)
+	c.Parent = p
 end
-
-local function stroke(parent, colour, thickness)
-	local s = Instance.new("UIStroke")
-	s.Color = colour or COL.line
-	s.Thickness = thickness or 1
-	s.Parent = parent
-	return s
-end
-
-local function label(parent, text, x, y, width, colour, size, bold)
+local function label(p, text, x, y, w, colour, size, bold)
 	local l = Instance.new("TextLabel")
-	l.Text = tostring(text)
+	l.Text, l.TextSize = tostring(text), size or 12
 	l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
-	l.TextSize = size or 12
-	l.TextColor3 = colour or COL.text
-	l.TextXAlignment = Enum.TextXAlignment.Left
-	l.BackgroundTransparency = 1
-	l.Position = UDim2.fromOffset(x, y)
-	l.Size = UDim2.fromOffset(width, 18)
-	l.Parent = parent
+	l.TextColor3, l.TextXAlignment, l.BackgroundTransparency = colour or COL.text, Enum.TextXAlignment.Left, 1
+	l.Position, l.Size, l.Parent = UDim2.fromOffset(x, y), UDim2.fromOffset(w, 18), p
 	return l
 end
-
-local function button(parent, text, x, y, w, h, colour, onClick)
+local function button(p, text, x, y, w, h, colour, onClick)
 	local b = Instance.new("TextButton")
-	b.Text = tostring(text)
-	b.Font = Enum.Font.GothamMedium
-	b.TextSize = 12
-	b.TextColor3 = COL.text
-	b.BackgroundColor3 = colour or COL.panel2
-	b.BorderSizePixel = 0
-	b.Position = UDim2.fromOffset(x, y)
-	b.Size = UDim2.fromOffset(w, h or 28)
-	b.Parent = parent
+	b.Text, b.Font, b.TextSize, b.TextColor3 = tostring(text), Enum.Font.GothamMedium, 12, COL.text
+	b.BackgroundColor3, b.BorderSizePixel = colour or COL.panel2, 0
+	b.Position, b.Size, b.Parent = UDim2.fromOffset(x, y), UDim2.fromOffset(w, h or 28), p
 	corner(b, 7)
 	b.MouseButton1Click:Connect(onClick)
 	return b
 end
-
-local function toggle(parent, text, x, y, w, getter, setter)
-	local row = Instance.new("TextButton")
-	row.Text = ""
-	row.BackgroundColor3 = COL.panel
-	row.BorderSizePixel = 0
-	row.AutoButtonColor = false
-	row.Position = UDim2.fromOffset(x, y)
-	row.Size = UDim2.fromOffset(w, 32)
-	row.Parent = parent
-	corner(row, 8)
-
-	label(row, text, 10, 7, w - 60, COL.text, 12)
-
-	local pill = Instance.new("Frame")
-	pill.Size = UDim2.fromOffset(34, 18)
-	pill.Position = UDim2.fromOffset(w - 44, 7)
-	pill.BackgroundColor3 = COL.line
-	pill.BorderSizePixel = 0
-	pill.Parent = row
-	corner(pill, 9)
-
-	local knob = Instance.new("Frame")
-	knob.Size = UDim2.fromOffset(14, 14)
-	knob.Position = UDim2.fromOffset(2, 2)
-	knob.BackgroundColor3 = COL.text
-	knob.BorderSizePixel = 0
-	knob.Parent = pill
-	corner(knob, 7)
-
-	local function paint()
-		local on = getter()
-		pill.BackgroundColor3 = on and COL.accent or COL.line
-		TweenService:Create(knob, TweenInfo.new(0.12), {
-			Position = on and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2),
-		}):Play()
-	end
-
-	row.MouseButton1Click:Connect(function()
-		setter(not getter())
-		paint()
-	end)
-	paint()
-	return row, paint
-end
-
--- ================= window =================
 pcall(function()
 	local old = game:GetService("CoreGui"):FindFirstChild("RAU_Hub")
 	if old then old:Destroy() end
 end)
-
 local gui = Instance.new("ScreenGui")
-gui.Name = "RAU_Hub"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.DisplayOrder = 9999
-if not pcall(function() gui.Parent = game:GetService("CoreGui") end) then
-	gui.Parent = PG
-end
-
+gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset = "RAU_Hub", false, true
+gui.ZIndexBehavior, gui.DisplayOrder = Enum.ZIndexBehavior.Sibling, 9999
+if not pcall(function() gui.Parent = game:GetService("CoreGui") end) then gui.Parent = PG end
 local W, H = 470, 372
 local main = Instance.new("Frame")
-main.Size = UDim2.fromOffset(W, H)
-main.Position = UDim2.fromOffset(70, 110)
-main.BackgroundColor3 = COL.bg
-main.BorderSizePixel = 0
-main.Active = true
-main.Parent = gui
+main.Size, main.Position, main.BackgroundColor3 = UDim2.fromOffset(W, H), UDim2.fromOffset(70, 110), COL.bg
+main.BorderSizePixel, main.Active, main.Parent = 0, true, gui
 corner(main, 12)
-stroke(main, COL.line)
-
 local scale = Instance.new("UIScale")
 scale.Parent = main
 local function fit()
-	local vp = (CAM and CAM.ViewportSize) or Vector2.new(1280, 720)
-	scale.Scale = math.clamp(math.min(1, math.min(vp.X / (W + 80), vp.Y / (H + 130))), 0.6, 1)
+	local vp = CAM.ViewportSize
+	scale.Scale = clamp(math.min(vp.X / (W + 80), vp.Y / (H + 130), 1), 0.6, 1)
 end
 fit()
 CAM:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
-
 local bar = Instance.new("Frame")
-bar.Size = UDim2.new(1, 0, 0, 38)
-bar.BackgroundTransparency = 1
-bar.Parent = main
-
-local dot = Instance.new("Frame")
-dot.Size = UDim2.fromOffset(8, 8)
-dot.Position = UDim2.fromOffset(14, 15)
-dot.BackgroundColor3 = COL.accent
-dot.Parent = bar
-corner(dot, 4)
-
+bar.Size, bar.BackgroundTransparency, bar.Parent = UDim2.new(1, 0, 0, 38), 1, main
 label(bar, "Roll A Username  ·  minigames", 30, 10, W - 110, COL.text, 13, true)
-
-local function mini(text, x, onClick, colour)
+local dot = Instance.new("Frame")
+dot.Size, dot.Position, dot.BackgroundColor3, dot.Parent = UDim2.fromOffset(8, 8), UDim2.fromOffset(14, 15), COL.accent, bar
+corner(dot, 4)
+local function mini(text, x, onClick)
 	local b = Instance.new("TextButton")
-	b.Text = text
-	b.Font = Enum.Font.GothamBold
-	b.TextSize = 13
-	b.TextColor3 = colour or COL.dim
-	b.BackgroundTransparency = 1
-	b.Position = UDim2.fromOffset(x, 9)
-	b.Size = UDim2.fromOffset(22, 22)
-	b.Parent = bar
+	b.Text, b.Font, b.TextSize, b.TextColor3 = text, Enum.Font.GothamBold, 13, COL.dim
+	b.BackgroundTransparency, b.Position, b.Size, b.Parent = 1, UDim2.fromOffset(x, 9), UDim2.fromOffset(22, 22), bar
 	b.MouseButton1Click:Connect(onClick)
-	return b
 end
-
 local shrunk = false
-mini("–", W - 60, function()
+mini("-", W - 60, function()
 	shrunk = not shrunk
 	main.Size = shrunk and UDim2.fromOffset(W, 38) or UDim2.fromOffset(W, H)
 end)
 mini("x", W - 32, function() gui:Destroy() end)
-
-local dragging, dragStart, startPos
-bar.InputBegan:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1
-		or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = true
-		dragStart = input.Position
-		startPos = main.Position
+local drag, startPos
+bar.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		drag, startPos = i.Position, main.Position
 	end
 end)
-UIS.InputChanged:Connect(function(input)
-	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-		or input.UserInputType == Enum.UserInputType.Touch) then
-		local d = input.Position - dragStart
+UIS.InputChanged:Connect(function(i)
+	if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+		local d = i.Position - drag
 		main.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
 	end
 end)
-UIS.InputEnded:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1
-		or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = false
-	end
+UIS.InputEnded:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then drag = nil end
 end)
-
-local tabNames = { "Signal Lost", "Bamboo Breeze", "Log", "Dump" }
+local tabs = { "Signal Lost", "Bamboo Breeze", "Log", "Dump" }
 local tabBar = Instance.new("Frame")
-tabBar.Position = UDim2.fromOffset(14, 44)
-tabBar.Size = UDim2.new(1, -28, 0, 28)
-tabBar.BackgroundTransparency = 1
-tabBar.Parent = main
-
+tabBar.Position, tabBar.Size, tabBar.BackgroundTransparency, tabBar.Parent = UDim2.fromOffset(14, 44), UDim2.new(1, -28, 0, 28), 1, main
 local content = Instance.new("Frame")
-content.Position = UDim2.fromOffset(14, 80)
-content.Size = UDim2.new(1, -28, 1, -94)
-content.BackgroundTransparency = 1
-content.Parent = main
-
-local pageFrames = {}
-for _, name in ipairs(tabNames) do
+content.Position, content.Size, content.BackgroundTransparency, content.Parent = UDim2.fromOffset(14, 80), UDim2.new(1, -28, 1, -94), 1, main
+local pages, tabButtons = {}, {}
+for _, n in ipairs(tabs) do
 	local p = Instance.new("Frame")
-	p.Size = UDim2.fromScale(1, 1)
-	p.BackgroundTransparency = 1
-	p.Visible = false
-	p.Parent = content
-	pageFrames[name] = p
+	p.Size, p.BackgroundTransparency, p.Visible, p.Parent = UDim2.fromScale(1, 1), 1, false, content
+	pages[n] = p
 end
-
-local tabButtons = {}
 local function showTab(name)
-	for n, p in pairs(pageFrames) do p.Visible = (n == name) end
+	for n, p in pairs(pages) do p.Visible = (n == name) end
 	for n, b in pairs(tabButtons) do
 		b.TextColor3 = (n == name) and COL.text or COL.dim
 		b.BackgroundColor3 = (n == name) and COL.panel2 or COL.panel
 	end
 end
-
-local xCursor = 0
-for _, name in ipairs(tabNames) do
-	local size = TextService:GetTextSize(name, 12, Enum.Font.GothamMedium, Vector2.new(400, 40))
-	local w = size.X + 26
+local x = 0
+for _, n in ipairs(tabs) do
+	local w = TS:GetTextSize(n, 12, Enum.Font.GothamMedium, Vector2.new(400, 40)).X + 26
 	local b = Instance.new("TextButton")
-	b.Text = name
-	b.Font = Enum.Font.GothamMedium
-	b.TextSize = 12
-	b.TextColor3 = COL.dim
-	b.BackgroundColor3 = COL.panel
-	b.BorderSizePixel = 0
-	b.AutoButtonColor = false
-	b.Position = UDim2.fromOffset(xCursor, 0)
-	b.Size = UDim2.fromOffset(w, 28)
-	b.Parent = tabBar
+	b.Text, b.Font, b.TextSize, b.TextColor3 = n, Enum.Font.GothamMedium, 12, COL.dim
+	b.BackgroundColor3, b.BorderSizePixel, b.AutoButtonColor = COL.panel, 0, false
+	b.Position, b.Size, b.Parent = UDim2.fromOffset(x, 0), UDim2.fromOffset(w, 28), tabBar
 	corner(b, 8)
-	b.MouseButton1Click:Connect(function() showTab(name) end)
-	tabButtons[name] = b
-	xCursor += w + 6
+	b.MouseButton1Click:Connect(function() showTab(n) end)
+	tabButtons[n] = b
+	x += w + 6
 end
-
--- ================= game pages =================
-local function gamePage(g, tabName)
-	local page = pageFrames[tabName]
-
+local function gamePage(g, tab)
+	local page = pages[tab]
 	label(page, g.name, 0, 0, 300, COL.text, 14, true)
 	local status = label(page, "Open the minigame, then press Play.", 0, 20, 420, COL.dim, 11)
 	ui.statusOf[g.key] = status
-
-	toggle(page, "Play automatically", 0, 44, 420, function()
-		return S.running and S.key == g.key
-	end, function(v)
-		if v then
-			task.spawn(function() start(g) end)
-		else
-			stop()
-		end
-		ui.autoOf[g.key] = v
-	end)
-
-	toggle(page, "Read the screen again", 0, 82, 420, function()
-		return S.calibrating
-	end, function(v)
-		if v then task.spawn(function() calibrate(g) end) end
-	end)
-
-	button(page, "Play", 0, 122, 92, 28, COL.accent, function()
-		task.spawn(function() start(g) end)
+	button(page, "Play", 0, 48, 92, 28, COL.accent, function()
+		task.spawn(start, g)
 		status.Text = "Reading the screen ..."
 	end)
-	button(page, "Stop", 98, 122, 76, 28, COL.panel2, function()
-		stop()
-		status.Text = "Stopped."
-	end)
-	button(page, "Test jump", 180, 122, 100, 28, COL.panel, function()
-		press(g)
+	button(page, "Stop", 98, 48, 76, 28, COL.panel2, function() stop() status.Text = "Stopped." end)
+	button(page, "Test press", 180, 48, 100, 28, COL.panel, function()
+		press(g, true)
 		log(g.name .. ": one test press sent.", COL.dim)
 		status.Text = "Test press sent."
 	end)
-
-	local keyBtn = button(page, "Press: Space", 0, 160, 128, 28, COL.panel, function()
+	button(page, "Set player", 0, 84, 110, 28, COL.panel, function()
+		S.key = g.key
+		pickPlayer(g)
+		status.Text = "Click the player in the game."
+	end)
+	button(page, "Read again", 118, 84, 100, 28, COL.panel, function()
+		task.spawn(calibrate, g)
+		status.Text = "Reading the screen ..."
+	end)
+	button(page, "Copy dump", 226, 84, 100, 28, COL.panel, function()
+		local text = dump()
+		pcall(function() setclipboard(text) end)
+		log("Dump copied (" .. #text .. " characters).", COL.ok)
+		status.Text = "Dump copied. Send it to Buffy."
+	end)
+	local keyBtn = button(page, "Press: Space", 0, 122, 128, 28, COL.panel, function()
 		if S.input == "space" then
-			S.input = "click"
-			keyBtn.Text = "Press: Click"
+			S.input, keyBtn.Text = "click", "Press: Click"
 			log("Input is now a screen click.", COL.dim)
 		else
-			S.input = "space"
-			keyBtn.Text = "Press: Space"
+			S.input, keyBtn.Text = "space", "Press: Space"
 			log("Input is now the Space key.", COL.dim)
 		end
 	end)
-	ui.inputOf[g.key] = keyBtn
-
-	button(page, "Copy dump", 136, 160, 108, 28, COL.panel, function()
-		local text = buildDump()
-		pcall(function() setclipboard(text) end)
-		log("Dump copied (" .. tostring(#text) .. " characters).", COL.ok)
-		status.Text = "Dump copied. Send it to Buffy."
-	end)
-
-	label(page, g.mode == "runner" and "Jumps when the next thing gets close." or "Flaps when the bird drops low.",
-		0, 200, 420, COL.dim, 11)
-	label(page, "If it misses, press Read the screen again while the game runs.", 0, 218, 420, COL.dim, 11)
-
-	return page, status
+	local tune = label(page, "", 140, 128, 240, COL.dim, 11)
+	local function paint()
+		tune.Text = g.mode == "runner"
+			and ("Jump lead: " .. math.floor(S.lead * 1000 + 0.5) .. " ms")
+			or ("Flap height: " .. math.floor(S.bias) .. " px")
+	end
+	paint()
+	local function nudge(a)
+		if g.mode == "runner" then
+			S.lead = clamp(S.lead + a * 0.01, 0.05, 0.45)
+		else
+			S.bias = clamp(S.bias + a * 8, -160, 160)
+		end
+		paint()
+	end
+	button(page, "-", 140, 160, 30, 26, COL.panel, function() nudge(-1) end)
+	button(page, "+", 176, 160, 30, 26, COL.panel, function() nudge(1) end)
+	button(page, "Reset", 212, 160, 60, 26, COL.panel, function() S.lead, S.bias = 0.17, 0 paint() end)
+	label(page, g.mode == "runner" and "Press + to jump earlier, - to jump later."
+		or "Press + to flap higher, - to flap lower.", 0, 196, 420, COL.dim, 11)
+	label(page, "If it picks the wrong sprite, press Set player and click it.", 0, 214, 420, COL.dim, 11)
+	label(page, "Right Shift hides this menu.", 0, 232, 420, COL.dim, 11)
 end
-
-gamePage(GAME_BY_KEY["signal"], "Signal Lost")
-gamePage(GAME_BY_KEY["bamboo"], "Bamboo Breeze")
-
--- ================= log page =================
-local logPage = pageFrames["Log"]
+gamePage(BY_KEY.signal, "Signal Lost")
+gamePage(BY_KEY.bamboo, "Bamboo Breeze")
+local logPage = pages["Log"]
 local logBox = Instance.new("ScrollingFrame")
-logBox.Size = UDim2.new(1, 0, 1, -34)
-logBox.BackgroundColor3 = COL.panel
-logBox.BorderSizePixel = 0
-logBox.ScrollBarThickness = 4
-logBox.CanvasSize = UDim2.new(0, 0, 0, 0)
-logBox.AutomaticCanvasSize = Enum.AutomaticSize.Y
-logBox.Parent = logPage
+logBox.Size, logBox.BackgroundColor3, logBox.BorderSizePixel = UDim2.new(1, 0, 1, -34), COL.panel, 0
+logBox.ScrollBarThickness, logBox.AutomaticCanvasSize, logBox.Parent = 4, Enum.AutomaticSize.Y, logPage
 corner(logBox, 8)
-
 local pad = Instance.new("UIPadding")
-pad.PaddingLeft = UDim.new(0, 10)
-pad.PaddingTop = UDim.new(0, 8)
-pad.PaddingRight = UDim.new(0, 6)
-pad.Parent = logBox
-
-local listLayout = Instance.new("UIListLayout")
-listLayout.Padding = UDim.new(0, 3)
-listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-listLayout.Parent = logBox
-
-local logOrder = 0
-local logLines = {}
-
-function LOG_ADD(text, colour)
-	logOrder += 1
-	table.insert(logLines, text)
+pad.PaddingLeft, pad.PaddingTop, pad.PaddingRight, pad.Parent = UDim.new(0, 10), UDim.new(0, 8), UDim.new(0, 6), logBox
+local layout = Instance.new("UIListLayout")
+layout.Padding, layout.Parent = UDim.new(0, 3), logBox
+local order, lines = 0, {}
+function LOG(text, colour)
+	order += 1
+	table.insert(lines, text)
 	local l = Instance.new("TextLabel")
-	l.Text = text
-	l.Font = Enum.Font.Code
-	l.TextSize = 11
-	l.TextColor3 = colour or COL.text
-	l.TextWrapped = true
-	l.TextXAlignment = Enum.TextXAlignment.Left
-	l.BackgroundTransparency = 1
-	l.Size = UDim2.new(1, -16, 0, 0)
-	l.AutomaticSize = Enum.AutomaticSize.Y
-	l.LayoutOrder = logOrder
-	l.Parent = logBox
-	while #logLines > 120 do
-		table.remove(logLines, 1)
+	l.Text, l.Font, l.TextSize, l.TextColor3 = text, Enum.Font.Code, 11, colour or COL.text
+	l.TextWrapped, l.TextXAlignment, l.BackgroundTransparency = true, Enum.TextXAlignment.Left, 1
+	l.Size, l.AutomaticSize, l.LayoutOrder, l.Parent = UDim2.new(1, -16, 0, 0), Enum.AutomaticSize.Y, order, logBox
+	while #lines > 120 do
+		table.remove(lines, 1)
 		local first = logBox:FindFirstChildOfClass("TextLabel")
 		if first then first:Destroy() end
 	end
 end
-
-LOG_ADD("Ready. Place " .. tostring(game.PlaceId) .. ".", COL.ok)
-
+LOG("Ready. Place " .. game.PlaceId .. ".", COL.ok)
 button(logPage, "Copy log", 0, 322, 96, 26, COL.panel, function()
-	pcall(function() setclipboard(table.concat(logLines, "\n")) end)
+	pcall(function() setclipboard(table.concat(lines, "\n")) end)
 	log("Log copied.", COL.ok)
 end)
 button(logPage, "Clear", 104, 322, 72, 26, COL.panel, function()
 	for _, c in ipairs(logBox:GetChildren()) do
 		if c:IsA("TextLabel") then c:Destroy() end
 	end
-	logLines = {}
+	lines = {}
 end)
-
--- ================= dump page =================
-local dumpPage = pageFrames["Dump"]
+local dumpPage = pages["Dump"]
 label(dumpPage, "Share this to finish the tuning.", 0, 0, 420, COL.text, 13, true)
 label(dumpPage, "It lists every sprite, its place on screen, and every remote.", 0, 20, 420, COL.dim, 11)
-
 local dumpBox = Instance.new("ScrollingFrame")
-dumpBox.Position = UDim2.fromOffset(0, 46)
-dumpBox.Size = UDim2.new(1, 0, 1, -100)
-dumpBox.BackgroundColor3 = COL.panel
-dumpBox.BorderSizePixel = 0
-dumpBox.ScrollBarThickness = 4
-dumpBox.Parent = dumpPage
+dumpBox.Position, dumpBox.Size, dumpBox.BackgroundColor3 = UDim2.fromOffset(0, 46), UDim2.new(1, 0, 1, -100), COL.panel
+dumpBox.BorderSizePixel, dumpBox.ScrollBarThickness, dumpBox.Parent = 0, 4, dumpPage
 corner(dumpBox, 8)
-
 local dumpText = Instance.new("TextLabel")
-dumpText.Text = ""
-dumpText.Font = Enum.Font.Code
-dumpText.TextSize = 10
-dumpText.TextColor3 = COL.text
-dumpText.TextXAlignment = Enum.TextXAlignment.Left
-dumpText.TextYAlignment = Enum.TextYAlignment.Top
-dumpText.TextWrapped = true
-dumpText.BackgroundTransparency = 1
-dumpText.Position = UDim2.fromOffset(8, 8)
-dumpText.Size = UDim2.new(1, -16, 0, 0)
-dumpText.AutomaticSize = Enum.AutomaticSize.Y
+dumpText.Text, dumpText.Font, dumpText.TextSize = "", Enum.Font.Code, 10
+dumpText.TextColor3, dumpText.TextWrapped, dumpText.BackgroundTransparency = COL.text, true, 1
+dumpText.Position, dumpText.Size, dumpText.AutomaticSize = UDim2.fromOffset(8, 8), UDim2.new(1, -16, 0, 0), Enum.AutomaticSize.Y
 dumpText.Parent = dumpBox
-
 button(dumpPage, "Copy dump", 0, 336, 110, 26, COL.accent, function()
-	local text = buildDump()
+	local text = dump()
 	dumpText.Text = string.sub(text, 1, 6000)
 	pcall(function() setclipboard(text) end)
-	log("Dump copied (" .. tostring(#text) .. " characters).", COL.ok)
+	log("Dump copied (" .. #text .. " characters).", COL.ok)
 end)
 button(dumpPage, "Show dump", 118, 336, 110, 26, COL.panel, function()
-	local text = buildDump()
-	dumpText.Text = string.sub(text, 1, 6000)
-	log("Dump shown. " .. tostring(#text) .. " characters.", COL.dim)
+	dumpText.Text = string.sub(dump(), 1, 6000)
 end)
-
 showTab("Signal Lost")
-
--- ================= loops =================
-RunService.Heartbeat:Connect(function()
+RS.Heartbeat:Connect(function()
 	tick()
-	if S.running then
-		for key, status in pairs(ui.statusOf) do
-			if key == S.key then
-				status.Text = "Playing. " .. tostring(S.beats) .. " presses."
-			end
+	for key, status in pairs(ui.statusOf) do
+		if S.running and key == S.key then
+			status.Text = "Playing. " .. S.presses .. " presses, " .. S.restarts .. " restarts. " .. S.debug
+		elseif not S.running then
+			status.Text = "Ready. Press Play."
 		end
 	end
 end)
-
-UIS.InputBegan:Connect(function(input, typing)
-	if typing then return end
-	if input.KeyCode == Enum.KeyCode.RightShift then
-		main.Visible = not main.Visible
-	end
+UIS.InputBegan:Connect(function(i, typing)
+	if not typing and i.KeyCode == Enum.KeyCode.RightShift then main.Visible = not main.Visible end
 end)
-
 log("Menu ready. Right Shift shows or hides it.", COL.ok)
