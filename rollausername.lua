@@ -1,30 +1,27 @@
 --[[
-	Roll A Username - Signal Lost + Bamboo Breeze helper
-	Delta style menu, one file, nothing to install.
+	Roll A Username - Signal Lost + Bamboo Breeze autoplayer
+	Signal Lost is a Chrome Dino style runner. Bamboo Breeze is a Flappy Bird style flyer.
+	The script watches the minigame on screen, finds the player sprite and the
+	moving obstacles, and presses jump or flap at the right moment.
 
-	How it works
-	  1. Every remote the game fires is logged, with its arguments.
-	  2. Learn mode records the traffic the client sends while you win a minigame.
-	  3. Replay sends that same traffic again, so the minigame finishes on its own.
-	  4. Auto click clicks the buttons a minigame shows.
-	  5. Dump copies the UI tree and the remote list, so the script can be tuned.
+	Tabs: Signal Lost, Bamboo Breeze, Log, Dump
+	Right Shift shows or hides the menu.
 ]]
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
-local HttpService = game:GetService("HttpService")
 local TextService = game:GetService("TextService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 
 local LP = Players.LocalPlayer
 local PG = LP:WaitForChild("PlayerGui")
-
-local SAVE_FILE = "rau_minigames.json"
+local CAM = workspace.CurrentCamera
 
 local GAMES = {
-	{ key = "signal", name = "Signal Lost", words = { "signal", "lost", "radio", "static", "tune" } },
-	{ key = "bamboo", name = "Bamboo Breeze", words = { "bamboo", "breeze", "panda", "leaf" } },
+	{ key = "signal", name = "Signal Lost", mode = "runner", words = { "signal", "lost", "radio", "static" } },
+	{ key = "bamboo", name = "Bamboo Breeze", mode = "flap", words = { "bamboo", "breeze", "panda", "leaf" } },
 }
 local GAME_BY_KEY = {}
 for _, g in ipairs(GAMES) do GAME_BY_KEY[g.key] = g end
@@ -43,18 +40,28 @@ local COL = {
 }
 
 -- ================= state =================
-local state = {
-	autoClick = false,
-	capture = true,
-	learnKey = nil,
-	profiles = {},
-	fires = {},
-	lastOpen = {},
-	clicks = 0,
-	replays = 0,
+local S = {
+	running = false,
+	key = nil,
+	mode = nil,
+	input = "space",       -- "space" or "click"
+	autoStart = true,
+	player = nil,
+	calibrating = false,
+	calibratedAt = 0,
+	obstacles = {},
+	prevX = setmetatable({}, { __mode = "k" }),
+	moveAmt = setmetatable({}, { __mode = "k" }),
+	speed = 240,
+	groundY = nil,
+	areaTop = nil,
+	lastJump = 0,
+	lastSample = 0,
+	beats = 0,
+	plays = 0,
 }
 
-local ui = { replayLabels = {} }
+local ui = { statusOf = {}, autoOf = {}, inputOf = {} }
 local LOG_ADD = nil
 
 local function log(text, colour)
@@ -82,193 +89,302 @@ local function plain(v)
 	return v
 end
 
--- ================= save / load =================
-local function saveProfiles()
-	pcall(function()
-		if not writefile then return end
-		writefile(SAVE_FILE, HttpService:JSONEncode(state.profiles))
-	end)
+-- ================= minigame lookup =================
+local function shown(d)
+	if d:IsA("ScreenGui") then return d.Enabled end
+	local ok, v = pcall(function() return d.Visible end)
+	return ok and v
 end
 
-local function loadProfiles()
-	pcall(function()
-		if not isfile or not readfile then return end
-		if not isfile(SAVE_FILE) then return end
-		local data = HttpService:JSONDecode(readfile(SAVE_FILE))
-		if type(data) == "table" then state.profiles = data end
-	end)
-end
-loadProfiles()
-
--- ================= remote capture =================
-local MAX_FIRES = 150
-
-local function record(name, args)
-	if not state.capture then return end
-	table.insert(state.fires, { name = name, args = plain(args), t = os.clock() })
-	if #state.fires > MAX_FIRES then table.remove(state.fires, 1) end
-end
-
-task.spawn(function()
-	local ok = pcall(function()
-		local oldNamecall
-		oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-			local method = getnamecallmethod()
-			if typeof(self) == "Instance" then
-				if method == "FireServer" and (self:IsA("RemoteEvent") or self:IsA("UnreliableRemoteEvent")) then
-					pcall(record, self.Name, { ... })
-				elseif method == "InvokeServer" and self:IsA("RemoteFunction") then
-					pcall(record, self.Name, { ... })
-				end
-			end
-			return oldNamecall(self, ...)
-		end)
-	end)
-	if not ok then log("Remote logging is blocked in this executor.", COL.bad) end
-end)
-
--- ================= minigame helpers =================
 local function uiOf(g)
 	local hits = {}
 	for _, d in ipairs(PG:GetDescendants()) do
-		if d:IsA("ScreenGui") or d:IsA("Frame") then
-			if d.Visible and hasWord(d.Name, g.words) then table.insert(hits, d) end
+		if d:IsA("ScreenGui") or d:IsA("Frame") or d:IsA("CanvasGroup") then
+			if shown(d) and hasWord(d.Name, g.words) then table.insert(hits, d) end
 		end
 	end
 	return hits
 end
 
-local ACTION_WORDS = {
-	"hit", "tap", "press", "stop", "signal", "tune", "match",
-	"bamboo", "leaf", "breeze", "note", "target", "collect", "catch", "swing",
-	"start", "begin", "enter", "play",
-}
-
-local function click(button)
-	local fired = false
-	pcall(function()
-		if getconnections then
-			for _, c in ipairs(getconnections(button.MouseButton1Click)) do
-				pcall(c.Fire)
-				fired = true
-			end
-		end
-	end)
-	if fired then return true end
-	local ok = pcall(function()
-		local centre = button.AbsolutePosition + button.AbsoluteSize / 2
-		VirtualInputManager:SendMouseButtonEvent(centre.X, centre.Y, 0, true, game, 1)
-		task.wait(0.04)
-		VirtualInputManager:SendMouseButtonEvent(centre.X, centre.Y, 0, false, game, 1)
-	end)
-	return ok
+local function guiRoot(g)
+	local hits = uiOf(g)
+	if #hits == 0 then return nil end
+	local node = hits[1]
+	while node.Parent and node.Parent ~= PG do node = node.Parent end
+	return node
 end
 
-local function autoClickPass()
-	for _, d in ipairs(PG:GetDescendants()) do
-		if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible and d.Active then
-			local labelText = d.Name
-			if d:IsA("TextButton") then labelText = labelText .. " " .. tostring(d.Text) end
-			if hasWord(labelText, ACTION_WORDS) then
-				if click(d) then
-					state.clicks += 1
-					if ui.clickLabel then ui.clickLabel.Text = "Clicks " .. tostring(state.clicks) end
-					task.wait(0.06)
+local function isOpen(g)
+	local root = guiRoot(g)
+	if not root then return false end
+	if root:IsA("ScreenGui") then return root.Enabled end
+	return true
+end
+
+-- every visible sprite inside the minigame, with its screen box
+local function collect(g)
+	local root = guiRoot(g)
+	if not root then return {} end
+	local out = {}
+	for _, d in ipairs(root:GetDescendants()) do
+		local okSize = pcall(function() return d.AbsoluteSize end)
+		if okSize and shown(d)
+			and (d:IsA("Frame") or d:IsA("ImageLabel") or d:IsA("ImageButton") or d:IsA("TextButton")) then
+			local size = d.AbsoluteSize
+			if size.X >= 4 and size.Y >= 4 and size.X <= 640 and size.Y <= 640 then
+				table.insert(out, { obj = d, x = d.AbsolutePosition.X, y = d.AbsolutePosition.Y, w = size.X, h = size.Y })
+			end
+		end
+	end
+	return out
+end
+
+-- ================= input =================
+local function playAreaCentre(g)
+	local root = guiRoot(g)
+	local x, y = CAM.ViewportSize.X / 2, CAM.ViewportSize.Y / 2
+	if root and not root:IsA("ScreenGui") then
+		local box = root
+		if box then
+			x = box.AbsolutePosition.X + box.AbsoluteSize.X / 2
+			y = box.AbsolutePosition.Y + box.AbsoluteSize.Y / 2
+		end
+	end
+	return x, y
+end
+
+local function press(g)
+	local ok = false
+	if S.input == "click" then
+		ok = pcall(function()
+			local x, y = playAreaCentre(g)
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+		end)
+	else
+		ok = pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+		end)
+	end
+	if not ok then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+		end)
+	end
+	S.lastJump = os.clock()
+end
+
+-- ================= calibrate =================
+-- watch the screen for a moment, then decide which sprite is the player
+local function calibrate(g)
+	local root = guiRoot(g)
+	if not root then
+		log("I cannot see a window named " .. g.name .. " yet. Open the minigame first.", COL.warn)
+		return false
+	end
+	S.calibrating = true
+	log("Reading the screen for " .. g.name .. " ...", COL.dim)
+
+	local first, last = {}, {}
+	for _ = 1, 20 do
+		for _, o in ipairs(collect(g)) do
+			if not first[o.obj] then first[o.obj] = { x = o.x, y = o.y, w = o.w, h = o.h } end
+			last[o.obj] = { x = o.x, y = o.y, w = o.w, h = o.h }
+		end
+		task.wait(0.06)
+	end
+
+	local moving = {}
+	local topY, groundY = math.huge, -math.huge
+
+	-- the floor and the top of the play area
+	for obj, a in pairs(first) do
+		local b = last[obj]
+		if b then
+			if (b.x - a.x) < -4 then
+				table.insert(moving, { obj = obj, w = a.w, h = a.h })
+			end
+			topY = math.min(topY, b.y)
+			groundY = math.max(groundY, b.y + a.h)
+		end
+	end
+	if topY == math.huge then topY = 0 end
+	if groundY == -math.huge then groundY = CAM.ViewportSize.Y end
+
+	-- then the sprite that stands still and looks like a player
+	local bestScore, bestObj = -math.huge, nil
+	local screenW = CAM.ViewportSize.X
+	for obj, a in pairs(first) do
+		local b = last[obj]
+		if b then
+			local dx = b.x - a.x
+			local dy = b.y - a.y
+			local area = a.w * a.h
+			if math.abs(dx) <= 4 and area >= 40 and area <= 40000 and a.w < 320 and a.h < 320 then
+				local score
+				if g.mode == "flap" then
+					score = math.abs(dy) * 3 - area / 4000 - math.abs(a.x - screenW * 0.22) * 0.3
+				else
+					local floorGap = math.abs((b.y + a.h) - groundY)
+					score = -floorGap * 3 - area / 3000 - math.abs(a.x - screenW * 0.15) * 0.5
+				end
+				if score > bestScore then bestScore, bestObj = score, { obj = obj, w = a.w, h = a.h } end
+			end
+		end
+	end
+
+	if not bestObj then
+		log("I found no player sprite. Press Dump and send me the text.", COL.bad)
+		S.calibrating = false
+		return false
+	end
+
+	S.player = bestObj.obj
+	S.obstacles = moving
+	S.groundY = groundY
+	S.areaTop = topY
+	S.calibrating = false
+	S.calibratedAt = os.clock()
+
+	log("Player found: " .. bestObj.obj:GetFullName(), COL.ok)
+	log("Moving pieces: " .. tostring(#moving) .. ". Play area top " .. tostring(math.floor(topY))
+		.. ", floor " .. tostring(math.floor(groundY)) .. ".", COL.dim)
+	return true
+end
+
+-- ================= frame logic =================
+local function sampleSpeed(list, dt)
+	if dt <= 0 then return end
+	local fastest = 0
+	for _, o in ipairs(list) do
+		local prev = S.prevX[o.obj]
+		if prev then
+			local moved = prev - o.x
+			S.moveAmt[o.obj] = moved
+			local v = moved / dt
+			if v > fastest then fastest = v end
+		end
+		S.prevX[o.obj] = o.x
+	end
+	if fastest > 5 then
+		S.speed = S.speed * 0.7 + fastest * 0.3
+	end
+end
+
+local function runnerStep(g, list)
+	local p = S.player
+	if not p or not p.Parent then return end
+	local px = p.AbsolutePosition.X
+	local py = p.AbsolutePosition.Y
+	local pw = p.AbsoluteSize.X
+	local ph = p.AbsoluteSize.Y
+	local right = px + pw
+
+	for _, o in ipairs(list) do
+		if o.obj ~= p then
+			local moved = S.moveAmt[o.obj]
+			local movingLeft = moved and moved > 0.6
+			if movingLeft then
+				local gap = o.x - right
+				local lead = S.speed * 0.19 + 8
+				local lowEnough = (o.y + o.h) > (py + ph * 0.55)
+				if gap > -o.w and gap < lead and lowEnough then
+					if os.clock() - S.lastJump > 0.14 then
+						press(g)
+						S.beats += 1
+					end
+					break
 				end
 			end
 		end
 	end
 end
 
--- ================= fire / replay =================
-local remoteIndex = nil
-local function buildIndex()
-	remoteIndex = {}
-	for _, d in ipairs(game:GetDescendants()) do
-		if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") or d:IsA("RemoteFunction") then
-			remoteIndex[d.Name] = remoteIndex[d.Name] or d
+local function flapStep(g, list)
+	local p = S.player
+	if not p or not p.Parent then
+		-- no player known: keep the bird up on a steady rhythm
+		if os.clock() - S.lastJump > 0.38 then
+			press(g)
+			S.beats += 1
 		end
-	end
-end
-
-local function fireRecord(entry)
-	if not remoteIndex then buildIndex() end
-	local remote = remoteIndex[entry.name]
-	if not remote then
-		buildIndex()
-		remote = remoteIndex[entry.name]
-	end
-	if not remote then return false end
-	local args = entry.args or {}
-	pcall(function()
-		if remote:IsA("RemoteFunction") then
-			remote:InvokeServer(unpack(args))
-		else
-			remote:FireServer(unpack(args))
-		end
-	end)
-	return true
-end
-
-local function replay(profile, title)
-	if not profile or not profile.name then
-		log(title .. ": nothing saved yet. Turn Learn on, win once, press Save win.", COL.warn)
 		return
 	end
-	state.replays += 1
-	for _, l in pairs(ui.replayLabels) do l.Text = "Replays " .. tostring(state.replays) end
-	log(title .. ": replaying " .. tostring(profile.name), COL.accent)
-	task.spawn(function()
-		if profile.step and #profile.step > 0 then
-			for _, entry in ipairs(profile.step) do
-				fireRecord(entry)
-				task.wait(0.1)
-			end
-		else
-			fireRecord(profile)
+	local bottom = p.AbsolutePosition.Y + p.AbsoluteSize.Y
+	local floor = S.groundY or CAM.ViewportSize.Y
+	local top = S.areaTop or 0
+	local height = math.max(60, floor - top)
+	local line = floor - height * 0.34
+	if bottom > line and os.clock() - S.lastJump > 0.1 then
+		press(g)
+		S.beats += 1
+	end
+end
+
+local function tick()
+	if not S.running or not S.key then return end
+	local g = GAME_BY_KEY[S.key]
+	if not isOpen(g) then return end
+	local now = os.clock()
+	local dt = now - S.lastSample
+	if dt < 0.05 then return end
+	S.lastSample = now
+
+	local list = collect(g)
+	if not S.player or not S.player.Parent then
+		if not S.calibrating and now - S.calibratedAt > 1.5 then
+			S.calibratedAt = now
+			task.spawn(function() calibrate(g) end)
 		end
-	end)
+		return
+	end
+	sampleSpeed(list, dt)
+	if g.mode == "runner" then
+		runnerStep(g, list)
+	else
+		flapStep(g, list)
+	end
 end
 
-local function startLearn(key)
-	state.learnKey = key
-	state.capture = true
-	log(GAME_BY_KEY[key].name .. ": learn on. Play and win once, then press Save win.", COL.ok)
+local function start(g)
+	S.key = g.key
+	S.mode = g.mode
+	S.running = true
+	S.plays += 1
+	if S.player and not S.player.Parent then S.player = nil end
+	S.calibratedAt = os.clock()
+	calibrate(g)
+	log(g.name .. ": autoplay on.", COL.ok)
 end
 
-local function saveLearn(key)
-	if state.learnKey ~= key then
-		log("Press Learn on first, then win once.", COL.warn)
-		return nil
-	end
-	if #state.fires == 0 then
-		log("No traffic recorded. Remote logging may be blocked here.", COL.warn)
-		return nil
-	end
-	local slice = {}
-	for i = math.max(1, #state.fires - 8), #state.fires do
-		table.insert(slice, { name = state.fires[i].name, args = state.fires[i].args })
-	end
-	state.profiles[key] = { name = slice[#slice].name, args = slice[#slice].args, step = slice }
-	saveProfiles()
-	state.learnKey = nil
-	log(GAME_BY_KEY[key].name .. ": saved " .. tostring(state.profiles[key].name), COL.ok)
-	return state.profiles[key]
+local function stop()
+	S.running = false
+	log("Autoplay off.", COL.dim)
 end
 
 -- ================= dump =================
 local function buildDump()
 	local lines = {}
 	table.insert(lines, "RAU dump | place " .. tostring(game.PlaceId) .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
+	table.insert(lines, "viewport " .. tostring(CAM.ViewportSize.X) .. "x" .. tostring(CAM.ViewportSize.Y))
+	table.insert(lines, "player " .. (S.player and S.player:GetFullName() or "none"))
+	table.insert(lines, "speed " .. tostring(math.floor(S.speed)) .. " px/s | floor " .. tostring(S.groundY))
+	for _, g in ipairs(GAMES) do
+		local root = guiRoot(g)
+		table.insert(lines, g.name .. " window: " .. (root and root:GetFullName() or "not found"))
+	end
 	table.insert(lines, "", "== PlayerGui tree ==")
 	for _, d in ipairs(PG:GetDescendants()) do
 		if d:IsA("ScreenGui") or d:IsA("Frame") or d:IsA("TextButton")
-			or d:IsA("ImageButton") or d:IsA("TextLabel") or d:IsA("TextBox") then
+			or d:IsA("ImageButton") or d:IsA("ImageLabel") or d:IsA("TextLabel") then
 			local extra = ""
-			if d:IsA("TextButton") or d:IsA("TextLabel") or d:IsA("TextBox") then
+			if d:IsA("TextButton") or d:IsA("TextLabel") then
 				extra = ' text="' .. tostring(d.Text) .. '"'
 			end
-			table.insert(lines, d.ClassName .. " " .. d:GetFullName() .. " visible=" .. tostring(d.Visible) .. extra)
+			table.insert(lines, d.ClassName .. " " .. d:GetFullName() .. " visible=" .. tostring(d.Visible)
+				.. " pos=" .. tostring(math.floor(d.AbsolutePosition.X)) .. "," .. tostring(math.floor(d.AbsolutePosition.Y))
+				.. " size=" .. tostring(math.floor(d.AbsoluteSize.X)) .. "x" .. tostring(math.floor(d.AbsoluteSize.Y)) .. extra)
 		end
 	end
 	table.insert(lines, "", "== Remotes ==")
@@ -276,11 +392,6 @@ local function buildDump()
 		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
 			table.insert(lines, d.ClassName .. " " .. d:GetFullName())
 		end
-	end
-	table.insert(lines, "", "== Client fires (" .. tostring(#state.fires) .. ") ==")
-	for _, e in ipairs(state.fires) do
-		local okJ, json = pcall(HttpService.JSONEncode, HttpService, e.args)
-		table.insert(lines, e.name .. "  " .. (okJ and json or "?"))
 	end
 	return table.concat(lines, "\n")
 end
@@ -392,10 +503,10 @@ if not pcall(function() gui.Parent = game:GetService("CoreGui") end) then
 	gui.Parent = PG
 end
 
-local W, H = 470, 350
+local W, H = 470, 372
 local main = Instance.new("Frame")
 main.Size = UDim2.fromOffset(W, H)
-main.Position = UDim2.fromOffset(70, 120)
+main.Position = UDim2.fromOffset(70, 110)
 main.BackgroundColor3 = COL.bg
 main.BorderSizePixel = 0
 main.Active = true
@@ -406,12 +517,11 @@ stroke(main, COL.line)
 local scale = Instance.new("UIScale")
 scale.Parent = main
 local function fit()
-	local cam = workspace.CurrentCamera
-	local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
+	local vp = (CAM and CAM.ViewportSize) or Vector2.new(1280, 720)
 	scale.Scale = math.clamp(math.min(1, math.min(vp.X / (W + 80), vp.Y / (H + 130))), 0.6, 1)
 end
 fit()
-workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
+CAM:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
 
 local bar = Instance.new("Frame")
 bar.Size = UDim2.new(1, 0, 0, 38)
@@ -503,7 +613,7 @@ local function showTab(name)
 	end
 end
 
-local x = 0
+local xCursor = 0
 for _, name in ipairs(tabNames) do
 	local size = TextService:GetTextSize(name, 12, Enum.Font.GothamMedium, Vector2.new(400, 40))
 	local w = size.X + 26
@@ -515,60 +625,83 @@ for _, name in ipairs(tabNames) do
 	b.BackgroundColor3 = COL.panel
 	b.BorderSizePixel = 0
 	b.AutoButtonColor = false
-	b.Position = UDim2.fromOffset(x, 0)
+	b.Position = UDim2.fromOffset(xCursor, 0)
 	b.Size = UDim2.fromOffset(w, 28)
 	b.Parent = tabBar
 	corner(b, 8)
 	b.MouseButton1Click:Connect(function() showTab(name) end)
 	tabButtons[name] = b
-	x += w + 6
+	xCursor += w + 6
 end
 
--- ================= minigame pages =================
-local function minigamePage(key, tabName)
-	local g = GAME_BY_KEY[key]
+-- ================= game pages =================
+local function gamePage(g, tabName)
 	local page = pageFrames[tabName]
 
 	label(page, g.name, 0, 0, 300, COL.text, 14, true)
-	local status = label(page, "Waiting for the minigame to show up.", 0, 20, 420, COL.dim, 11)
+	local status = label(page, "Open the minigame, then press Play.", 0, 20, 420, COL.dim, 11)
+	ui.statusOf[g.key] = status
 
-	toggle(page, "Auto click the buttons", 0, 44, 420, function()
-		return state.autoClick
+	toggle(page, "Play automatically", 0, 44, 420, function()
+		return S.running and S.key == g.key
 	end, function(v)
-		state.autoClick = v
-		log("Auto click " .. (v and "on" or "off"), v and COL.ok or COL.dim)
+		if v then
+			task.spawn(function() start(g) end)
+		else
+			stop()
+		end
+		ui.autoOf[g.key] = v
 	end)
 
-	toggle(page, "Learn the win once", 0, 82, 420, function()
-		return state.learnKey == key
+	toggle(page, "Read the screen again", 0, 82, 420, function()
+		return S.calibrating
 	end, function(v)
-		if v then startLearn(key) else state.learnKey = nil end
+		if v then task.spawn(function() calibrate(g) end) end
 	end)
 
-	button(page, "Save win", 0, 122, 96, 28, COL.accent, function()
-		local saved = saveLearn(key)
-		if saved then status.Text = "Saved " .. tostring(saved.name) end
+	button(page, "Play", 0, 122, 92, 28, COL.accent, function()
+		task.spawn(function() start(g) end)
+		status.Text = "Reading the screen ..."
 	end)
-	local replayLabel = label(page, "Replays " .. tostring(state.replays), 224, 128, 96, COL.dim, 11)
-	ui.replayLabels[key] = replayLabel
-
-	button(page, "Replay once", 104, 122, 108, 28, COL.panel2, function()
-		replay(state.profiles[key], g.name)
+	button(page, "Stop", 98, 122, 76, 28, COL.panel2, function()
+		stop()
+		status.Text = "Stopped."
 	end)
-
-	button(page, "Clear saved win", 0, 158, 132, 26, COL.panel, function()
-		state.profiles[key] = nil
-		saveProfiles()
-		status.Text = "Saved win cleared."
-		log(g.name .. ": saved win cleared.", COL.dim)
+	button(page, "Test jump", 180, 122, 100, 28, COL.panel, function()
+		press(g)
+		log(g.name .. ": one test press sent.", COL.dim)
+		status.Text = "Test press sent."
 	end)
 
-	label(page, "A saved win fires by itself as soon as the minigame opens.", 0, 194, 420, COL.dim, 11)
+	local keyBtn = button(page, "Press: Space", 0, 160, 128, 28, COL.panel, function()
+		if S.input == "space" then
+			S.input = "click"
+			keyBtn.Text = "Press: Click"
+			log("Input is now a screen click.", COL.dim)
+		else
+			S.input = "space"
+			keyBtn.Text = "Press: Space"
+			log("Input is now the Space key.", COL.dim)
+		end
+	end)
+	ui.inputOf[g.key] = keyBtn
+
+	button(page, "Copy dump", 136, 160, 108, 28, COL.panel, function()
+		local text = buildDump()
+		pcall(function() setclipboard(text) end)
+		log("Dump copied (" .. tostring(#text) .. " characters).", COL.ok)
+		status.Text = "Dump copied. Send it to Buffy."
+	end)
+
+	label(page, g.mode == "runner" and "Jumps when the next thing gets close." or "Flaps when the bird drops low.",
+		0, 200, 420, COL.dim, 11)
+	label(page, "If it misses, press Read the screen again while the game runs.", 0, 218, 420, COL.dim, 11)
+
 	return page, status
 end
 
-minigamePage("signal", "Signal Lost")
-minigamePage("bamboo", "Bamboo Breeze")
+gamePage(GAME_BY_KEY["signal"], "Signal Lost")
+gamePage(GAME_BY_KEY["bamboo"], "Bamboo Breeze")
 
 -- ================= log page =================
 local logPage = pageFrames["Log"]
@@ -620,11 +753,11 @@ end
 
 LOG_ADD("Ready. Place " .. tostring(game.PlaceId) .. ".", COL.ok)
 
-button(logPage, "Copy log", 0, 302, 96, 26, COL.panel, function()
+button(logPage, "Copy log", 0, 322, 96, 26, COL.panel, function()
 	pcall(function() setclipboard(table.concat(logLines, "\n")) end)
 	log("Log copied.", COL.ok)
 end)
-button(logPage, "Clear", 104, 302, 72, 26, COL.panel, function()
+button(logPage, "Clear", 104, 322, 72, 26, COL.panel, function()
 	for _, c in ipairs(logBox:GetChildren()) do
 		if c:IsA("TextLabel") then c:Destroy() end
 	end
@@ -633,8 +766,8 @@ end)
 
 -- ================= dump page =================
 local dumpPage = pageFrames["Dump"]
-label(dumpPage, "Share this to finish the solver.", 0, 0, 420, COL.text, 13, true)
-label(dumpPage, "It lists the minigame buttons, the remotes, and your last clicks.", 0, 20, 420, COL.dim, 11)
+label(dumpPage, "Share this to finish the tuning.", 0, 0, 420, COL.text, 13, true)
+label(dumpPage, "It lists every sprite, its place on screen, and every remote.", 0, 20, 420, COL.dim, 11)
 
 local dumpBox = Instance.new("ScrollingFrame")
 dumpBox.Position = UDim2.fromOffset(0, 46)
@@ -659,13 +792,13 @@ dumpText.Size = UDim2.new(1, -16, 0, 0)
 dumpText.AutomaticSize = Enum.AutomaticSize.Y
 dumpText.Parent = dumpBox
 
-button(dumpPage, "Copy dump", 0, 316, 110, 26, COL.accent, function()
+button(dumpPage, "Copy dump", 0, 336, 110, 26, COL.accent, function()
 	local text = buildDump()
 	dumpText.Text = string.sub(text, 1, 6000)
 	pcall(function() setclipboard(text) end)
 	log("Dump copied (" .. tostring(#text) .. " characters).", COL.ok)
 end)
-button(dumpPage, "Show dump", 118, 316, 110, 26, COL.panel, function()
+button(dumpPage, "Show dump", 118, 336, 110, 26, COL.panel, function()
 	local text = buildDump()
 	dumpText.Text = string.sub(text, 1, 6000)
 	log("Dump shown. " .. tostring(#text) .. " characters.", COL.dim)
@@ -673,26 +806,15 @@ end)
 
 showTab("Signal Lost")
 
--- ================= main loop =================
-task.spawn(function()
-	while gui.Parent do
-		local ok, err = pcall(function()
-			if state.autoClick then autoClickPass() end
-			for _, g in ipairs(GAMES) do
-				local openNow = #uiOf(g) > 0
-				local was = state.lastOpen[g.key]
-				if openNow and not was then
-					log(g.name .. ": open.", COL.accent)
-					local profile = state.profiles[g.key]
-					if profile and profile.name then replay(profile, g.name) end
-				elseif not openNow and was then
-					log(g.name .. ": closed.", COL.dim)
-				end
-				state.lastOpen[g.key] = openNow
+-- ================= loops =================
+RunService.Heartbeat:Connect(function()
+	tick()
+	if S.running then
+		for key, status in pairs(ui.statusOf) do
+			if key == S.key then
+				status.Text = "Playing. " .. tostring(S.beats) .. " presses."
 			end
-		end)
-		if not ok then log("Loop error: " .. tostring(err), COL.bad) end
-		task.wait(0.35)
+		end
 	end
 end)
 

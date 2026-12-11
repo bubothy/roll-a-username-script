@@ -1,6 +1,7 @@
 # Roll A Username minigames
 
-Helper for the arcade minigames **Signal Lost** and **Bamboo Breeze** in
+Autoplayer for the arcade minigames **Signal Lost** (a Chrome Dino style runner) and
+**Bamboo Breeze** (a Flappy Bird style flyer) in
 [Roll A Username](https://www.roblox.com/games/92988546226876) (place 92988546226876).
 
 ## Load
@@ -9,14 +10,20 @@ Helper for the arcade minigames **Signal Lost** and **Bamboo Breeze** in
 loadstring(game:HttpGet("https://raw.githubusercontent.com/bubothy/roll-a-username-script/main/load.lua?t=" .. tostring(os.time())))()
 ```
 
-## What it does
+## How it plays
 
-- Logs every remote the game fires, with arguments.
-- **Learn** records the traffic your client sends while you win a minigame.
-- **Save win** stores that traffic in `rau_minigames.json`.
-- **Replay** sends the same traffic again. A saved win also fires by itself when
-  the minigame opens.
-- **Auto click** clicks visible minigame buttons.
-- **Dump** copies the PlayerGui tree and the remote list, so the script can be tuned.
+1. Open the minigame in the game.
+2. Open the menu with Right Shift, go to its tab, press **Play**.
+3. The script reads the screen for about 1 second. It finds the player sprite, the
+   moving obstacles, and the floor line.
+4. Signal Lost: it jumps when the next obstacle gets close. The jump point follows the
+   speed of the game, so it also works later in the run.
+5. Bamboo Breeze: it flaps when the bird drops below a low line.
+
+If the game listens to clicks instead of a key, press **Press: Space** to change it to
+**Press: Click**. **Test jump** sends one press, to check which one works.
+
+If it picks the wrong sprite, press **Read the screen again** while the game runs.
+**Copy dump** copies every sprite, its screen place, and all remotes, for tuning.
 
 Right Shift shows or hides the menu.
